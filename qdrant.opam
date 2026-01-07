@@ -7,8 +7,8 @@ description:
 maintainer: ["yousleepwhen <yousleepwhen@gmail.com>"]
 authors: ["yousleepwhen <yousleepwhen@gmail.com>"]
 license: "MIT"
-homepage: "https://github.com/jeong-sik/ocaml-qdrant"
-bug-reports: "https://github.com/jeong-sik/ocaml-qdrant/issues"
+homepage: "https://github.com/jeong-sik/qdrant-ocaml"
+bug-reports: "https://github.com/jeong-sik/qdrant-ocaml/issues"
 depends: [
   "ocaml" {>= "4.14"}
   "dune" {>= "3.0" & >= "3.0"}
@@ -34,4 +34,4 @@ build: [
     "@doc" {with-doc}
   ]
 ]
-dev-repo: "git+https://github.com/jeong-sik/ocaml-qdrant.git"
+dev-repo: "git+https://github.com/jeong-sik/qdrant-ocaml.git"

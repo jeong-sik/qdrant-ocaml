@@ -4,7 +4,7 @@
 
 (generate_opam_files true)
 
-(source (github jeong-sik/ocaml-qdrant))
+(source (github jeong-sik/qdrant-ocaml))
 (license MIT)
 (authors "yousleepwhen <yousleepwhen@gmail.com>")
 (maintainers "yousleepwhen <yousleepwhen@gmail.com>")
