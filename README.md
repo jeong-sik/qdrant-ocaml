@@ -1,4 +1,4 @@
-# ocaml-qdrant
+# qdrant-ocaml
 
 Pure OCaml client for [Qdrant](https://qdrant.tech/) vector database.
 
