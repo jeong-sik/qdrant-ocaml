@@ -6,8 +6,6 @@
     Reference: https://qdrant.tech/documentation/
 *)
 
-open Lwt.Syntax
-
 (** {1 Configuration} *)
 
 type config = {
@@ -153,17 +151,17 @@ let validate_chunk_size size =
 (** Chain multiple validations *)
 let ( let*? ) result f =
   match result with
-  | Error e -> Lwt.return_error e
+  | Error e -> Error e
   | Ok () -> f ()
 
 (** {1 Internal HTTP} *)
 
-(** Internal: HTTP request with timeout *)
-let make_request ~config ~meth ~path ?(body=`Null) () =
+(** Internal: HTTP request with timeout using Eio *)
+let make_request ~sw ~net ~clock ~config ~meth ~path ?(body=`Null) () =
   (* Validate API key if present *)
   match config.api_key with
   | Some key when String.contains key '\r' || String.contains key '\n' ->
-    Lwt.return_error (ValidationError "API key cannot contain CR/LF characters")
+    Error (ValidationError "API key cannot contain CR/LF characters")
   | _ ->
   let uri = Uri.of_string (config.base_url ^ path) in
   let headers =
@@ -178,72 +176,61 @@ let make_request ~config ~meth ~path ?(body=`Null) () =
     | json -> Yojson.Safe.to_string json
   in
 
-  (* HTTP request task *)
-  let http_task () =
-    try%lwt
-      let* (resp, resp_body) = match meth with
-        | `POST ->
-          let body = Cohttp_lwt.Body.of_string body_str in
-          Cohttp_lwt_unix.Client.post ~headers ~body uri
-        | `PUT ->
-          let body = Cohttp_lwt.Body.of_string body_str in
-          Cohttp_lwt_unix.Client.put ~headers ~body uri
-        | `DELETE ->
-          Cohttp_lwt_unix.Client.delete ~headers uri
-        | `GET ->
-          Cohttp_lwt_unix.Client.get ~headers uri
-        | `PATCH ->
-          let body = Cohttp_lwt.Body.of_string body_str in
-          Cohttp_lwt_unix.Client.patch ~headers ~body uri
+  let do_request () =
+    try
+      (* Create a client. Note: in production we might want to reuse clients/connections *)
+      let client = Cohttp_eio.Client.make ~https:None net in
+      let body_content = Cohttp_eio.Body.of_string body_str in
+      
+      let resp, resp_body = match meth with
+        | `POST -> Cohttp_eio.Client.post ~sw client ~headers ~body:body_content uri
+        | `PUT -> Cohttp_eio.Client.put ~sw client ~headers ~body:body_content uri
+        | `DELETE -> Cohttp_eio.Client.delete ~sw client ~headers uri
+        | `GET -> Cohttp_eio.Client.get ~sw client ~headers uri
+        | `PATCH -> Cohttp_eio.Client.patch ~sw client ~headers ~body:body_content uri
       in
+      
       let status = Cohttp.Response.status resp in
       let code = Cohttp.Code.code_of_status status in
-      let* body_str = Cohttp_lwt.Body.to_string resp_body in
+      
+      (* Read the entire body *)
+      let body_str = Eio.Buf_read.(parse_exn take_all) resp_body ~max_size:max_int in
 
       if Cohttp.Code.is_success code then
-        Lwt.return_ok body_str
-      else if code = 404 then
-        Lwt.return_error (NotFound path)
+        Ok body_str
       else
-        Lwt.return_error (ApiError (code, body_str))
-    with
-    | Unix.Unix_error (err, _, _) ->
-      Lwt.return_error (ConnectionError (Unix.error_message err))
-    | exn ->
-      Lwt.return_error (ConnectionError (Printexc.to_string exn))
+        Error (ApiError (code, body_str))
+    with exn ->
+      Error (ConnectionError (Printexc.to_string exn))
   in
 
-  (* Apply timeout using Lwt.pick *)
-  Lwt.pick [
-    http_task ();
-    (let%lwt () = Lwt_unix.sleep config.timeout_s in Lwt.return_error Timeout)
-  ]
+  (* Apply timeout using Eio.Fiber.first *)
+  Eio.Fiber.first
+    (fun () -> do_request ())
+    (fun () -> 
+       Eio.Time.sleep clock config.timeout_s;
+       Error Timeout)
 
 (** {1 Health & Info} *)
 
-(** Check if Qdrant is healthy.
-    Returns Ok true if healthy, Ok false if unhealthy response,
-    Error if cannot determine (connection failure, timeout, etc.) *)
-let health ?(config=default_config) () =
-  let* result = make_request ~config ~meth:`GET ~path:"/healthz" () in
-  match result with
-  | Ok _ -> Lwt.return_ok true
+(** Check if Qdrant is healthy. *)
+let health ~sw ~net ~clock ?(config=default_config) () =
+  match make_request ~sw ~net ~clock ~config ~meth:`GET ~path:"/healthz" () with
+  | Ok _ -> Ok true
   | Error (NotFound _) ->
     (* Fallback to root for older versions *)
-    let* result = make_request ~config ~meth:`GET ~path:"/" () in
-    (match result with
-     | Ok _ -> Lwt.return_ok true
-     | Error e -> Lwt.return_error e)
+    (match make_request ~sw ~net ~clock ~config ~meth:`GET ~path:"/" () with
+     | Ok _ -> Ok true
+     | Error e -> Error e)
   | Error (ApiError (code, _)) when code >= 500 ->
     (* Server error = unhealthy *)
-    Lwt.return_ok false
-  | Error e -> Lwt.return_error e
+    Ok false
+  | Error e -> Error e
 
 (** Get Qdrant version *)
-let version ?(config=default_config) () =
-  let* result = make_request ~config ~meth:`GET ~path:"/" () in
-  match result with
-  | Error e -> Lwt.return_error e
+let version ~sw ~net ~clock ?(config=default_config) () =
+  match make_request ~sw ~net ~clock ~config ~meth:`GET ~path:"/" () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -251,17 +238,16 @@ let version ?(config=default_config) () =
         |> Yojson.Safe.Util.member "version"
         |> Yojson.Safe.Util.to_string
       in
-      Lwt.return_ok version
+      Ok version
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))
 
 (** {1 Collections} *)
 
 (** List all collections *)
-let list_collections ?(config=default_config) () =
-  let* result = make_request ~config ~meth:`GET ~path:"/collections" () in
-  match result with
-  | Error e -> Lwt.return_error e
+let list_collections ~sw ~net ~clock ?(config=default_config) () =
+  match make_request ~sw ~net ~clock ~config ~meth:`GET ~path:"/collections" () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -272,18 +258,17 @@ let list_collections ?(config=default_config) () =
         |> List.map (fun c ->
           c |> Yojson.Safe.Util.member "name" |> Yojson.Safe.Util.to_string)
       in
-      Lwt.return_ok collections
+      Ok collections
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))
 
 (** Check if collection exists *)
-let collection_exists ?(config=default_config) ~name () =
+let collection_exists ~sw ~net ~clock ?(config=default_config) ~name () =
   let*? () = validate_collection name in
   let path = Printf.sprintf "/collections/%s/exists" name in
-  let* result = make_request ~config ~meth:`GET ~path () in
-  match result with
-  | Error (NotFound _) -> Lwt.return_ok false
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`GET ~path () with
+  | Error (NotFound _) -> Ok false
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -292,17 +277,16 @@ let collection_exists ?(config=default_config) ~name () =
         |> Yojson.Safe.Util.member "exists"
         |> Yojson.Safe.Util.to_bool
       in
-      Lwt.return_ok exists
+      Ok exists
     with exn ->
-      Lwt.return_error (ParseError (Printf.sprintf "Failed to parse exists response: %s" (Printexc.to_string exn)))
+      Error (ParseError (Printf.sprintf "Failed to parse exists response: %s" (Printexc.to_string exn)))
 
 (** Get collection info *)
-let get_collection ?(config=default_config) ~name () =
+let get_collection ~sw ~net ~clock ?(config=default_config) ~name () =
   let*? () = validate_collection name in
   let path = Printf.sprintf "/collections/%s" name in
-  let* result = make_request ~config ~meth:`GET ~path () in
-  match result with
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`GET ~path () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -326,12 +310,12 @@ let get_collection ?(config=default_config) ~name () =
         |> Yojson.Safe.Util.to_int_option
         |> Option.value ~default:0
       in
-      Lwt.return_ok { status; vectors_count; points_count; segments_count }
+      Ok { status; vectors_count; points_count; segments_count }
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))
 
 (** Create a collection *)
-let create_collection ?(config=default_config) ~name ~vector_config () =
+let create_collection ~sw ~net ~clock ?(config=default_config) ~name ~vector_config () =
   let*? () = validate_collection name in
   let*? () = validate_vector_size vector_config.size in
   let path = Printf.sprintf "/collections/%s" name in
@@ -341,36 +325,32 @@ let create_collection ?(config=default_config) ~name ~vector_config () =
       ("distance", `String (distance_to_string vector_config.distance));
     ]);
   ] in
-  let* result = make_request ~config ~meth:`PUT ~path ~body () in
-  match result with
-  | Ok _ -> Lwt.return_ok ()
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`PUT ~path ~body () with
+  | Ok _ -> Ok ()
+  | Error e -> Error e
 
 (** Delete a collection *)
-let delete_collection ?(config=default_config) ~name () =
+let delete_collection ~sw ~net ~clock ?(config=default_config) ~name () =
   let*? () = validate_collection name in
   let path = Printf.sprintf "/collections/%s" name in
-  let* result = make_request ~config ~meth:`DELETE ~path () in
-  match result with
-  | Ok _ -> Lwt.return_ok ()
-  | Error (NotFound _) -> Lwt.return_ok ()  (* Already deleted *)
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`DELETE ~path () with
+  | Ok _ -> Ok ()
+  | Error (NotFound _) -> Ok ()  (* Already deleted *)
+  | Error e -> Error e
 
 (** {1 Points} *)
 
 (** Convert ID to JSON (integer if numeric, otherwise UUID string).
     Uses Intlit for large integers to avoid overflow. *)
 let id_to_json id =
-  (* Check if it's a valid numeric string (digits only, no leading zeros except "0") *)
   let is_numeric s =
     String.length s > 0 &&
     (s = "0" || (s.[0] <> '0' && String.for_all (fun c -> c >= '0' && c <= '9') s))
   in
   if is_numeric id then
-    (* Use Intlit for arbitrary precision integers *)
     `Intlit id
   else
-    `String id  (* UUID or other string ID *)
+    `String id
 
 (** Parse ID from JSON response. Handles string, int, and intlit. *)
 let id_of_json = function
@@ -380,7 +360,7 @@ let id_of_json = function
   | json -> failwith (Printf.sprintf "Invalid ID type: %s" (Yojson.Safe.to_string json))
 
 (** Upsert points into a collection *)
-let upsert ?(config=default_config) ~collection ~(points:point list) () =
+let upsert ~sw ~net ~clock ?(config=default_config) ~collection ~(points:point list) () =
   let*? () = validate_collection collection in
   let path = Printf.sprintf "/collections/%s/points?wait=true" collection in
   let points_json = List.map (fun (p:point) ->
@@ -391,31 +371,28 @@ let upsert ?(config=default_config) ~collection ~(points:point list) () =
     ]
   ) points in
   let body = `Assoc [("points", `List points_json)] in
-  let* result = make_request ~config ~meth:`PUT ~path ~body () in
-  match result with
-  | Ok _ -> Lwt.return_ok (List.length points)
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`PUT ~path ~body () with
+  | Ok _ -> Ok (List.length points)
+  | Error e -> Error e
 
 (** Delete points by IDs *)
-let delete_points ?(config=default_config) ~collection ~ids () =
+let delete_points ~sw ~net ~clock ?(config=default_config) ~collection ~ids () =
   let*? () = validate_collection collection in
   let path = Printf.sprintf "/collections/%s/points/delete?wait=true" collection in
   let body = `Assoc [
     ("points", `List (List.map id_to_json ids));
   ] in
-  let* result = make_request ~config ~meth:`POST ~path ~body () in
-  match result with
-  | Ok _ -> Lwt.return_ok ()
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`POST ~path ~body () with
+  | Ok _ -> Ok ()
+  | Error e -> Error e
 
 (** Get point by ID *)
-let get_point ?(config=default_config) ~collection ~id () =
+let get_point ~sw ~net ~clock ?(config=default_config) ~collection ~id () =
   let*? () = validate_collection collection in
   let*? () = validate_id id in
   let path = Printf.sprintf "/collections/%s/points/%s" collection id in
-  let* result = make_request ~config ~meth:`GET ~path () in
-  match result with
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`GET ~path () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -428,14 +405,14 @@ let get_point ?(config=default_config) ~collection ~id () =
         |> Array.of_list
       in
       let payload = result |> Yojson.Safe.Util.member "payload" in
-      Lwt.return_ok { id; score = 1.0; payload; vector = Some vector }
+      Ok { id; score = 1.0; payload; vector = Some vector }
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))
 
 (** {1 Search} *)
 
 (** Search for similar vectors *)
-let search ?(config=default_config) ~collection ~vector ~limit
+let search ~sw ~net ~clock ?(config=default_config) ~collection ~vector ~limit
     ?(score_threshold=0.0) ?(with_vector=false) () =
   let*? () = validate_collection collection in
   let*? () = validate_vector vector in
@@ -448,9 +425,8 @@ let search ?(config=default_config) ~collection ~vector ~limit
     ("with_payload", `Bool true);
     ("with_vector", `Bool with_vector);
   ] in
-  let* result = make_request ~config ~meth:`POST ~path ~body () in
-  match result with
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`POST ~path ~body () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -472,12 +448,12 @@ let search ?(config=default_config) ~collection ~vector ~limit
           { id; score; payload; vector }
         )
       in
-      Lwt.return_ok results
+      Ok results
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))
 
 (** Search with filter *)
-let search_with_filter ?(config=default_config) ~collection ~vector ~limit
+let search_with_filter ~sw ~net ~clock ?(config=default_config) ~collection ~vector ~limit
     ~filter ?(score_threshold=0.0) ?(with_vector=false) () =
   let*? () = validate_collection collection in
   let*? () = validate_vector vector in
@@ -491,9 +467,8 @@ let search_with_filter ?(config=default_config) ~collection ~vector ~limit
     ("with_vector", `Bool with_vector);
     ("filter", filter);
   ] in
-  let* result = make_request ~config ~meth:`POST ~path ~body () in
-  match result with
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`POST ~path ~body () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -515,23 +490,22 @@ let search_with_filter ?(config=default_config) ~collection ~vector ~limit
           { id; score; payload; vector }
         )
       in
-      Lwt.return_ok results
+      Ok results
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))
 
 (** {1 Scroll} *)
 
 (** Scroll through all points *)
-let scroll ?(config=default_config) ~collection ?(limit=10) ?offset () =
+let scroll ~sw ~net ~clock ?(config=default_config) ~collection ?(limit=10) ?offset () =
   let*? () = validate_collection collection in
   let path = Printf.sprintf "/collections/%s/points/scroll" collection in
   let body = `Assoc (
     [("limit", `Int limit); ("with_payload", `Bool true); ("with_vector", `Bool false)]
     @ (match offset with Some o -> [("offset", `String o)] | None -> [])
   ) in
-  let* result = make_request ~config ~meth:`POST ~path ~body () in
-  match result with
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`POST ~path ~body () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -554,18 +528,17 @@ let scroll ?(config=default_config) ~collection ?(limit=10) ?offset () =
           | `Null -> None
           | _ -> None)
       in
-      Lwt.return_ok (points, next_offset)
+      Ok (points, next_offset)
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))
 
 (** Count points in collection *)
-let count ?(config=default_config) ~collection () =
+let count ~sw ~net ~clock ?(config=default_config) ~collection () =
   let*? () = validate_collection collection in
   let path = Printf.sprintf "/collections/%s/points/count" collection in
   let body = `Assoc [("exact", `Bool true)] in
-  let* result = make_request ~config ~meth:`POST ~path ~body () in
-  match result with
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`POST ~path ~body () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -574,9 +547,9 @@ let count ?(config=default_config) ~collection () =
         |> Yojson.Safe.Util.member "count"
         |> Yojson.Safe.Util.to_int
       in
-      Lwt.return_ok count
+      Ok count
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))
 
 (** {1 Typed Filter API}
 
@@ -585,13 +558,13 @@ let count ?(config=default_config) ~collection () =
 
     Example:
     {[
-      let filter = Filter.(
-        Must [
-          MatchKeyword ("category", "tech");
-          Range ("price", { gt = None; gte = Some 10.0; lt = None; lte = Some 100.0 });
-        ]
-      ) in
-      search_with_filter ~collection:"items" ~vector ~limit:10
+      let filter = Filter.( 
+        Must [ 
+          MatchKeyword ("category", "tech"); 
+          Range ("price", { gt = None; gte = Some 10.0; lt = None; lte = Some 100.0 }); 
+        ] 
+      ) in 
+      search_with_filter ~collection:"items" ~vector ~limit:10 
         ~filter:(Filter.to_json filter) ()
     ]}
 *)
@@ -682,11 +655,11 @@ module Filter = struct
 
   (** Create a range condition for floats *)
   let range key ?gt ?gte ?lt ?lte () =
-    Range (key, bounds ?gt ?gte ?lt ?lte ())
+    Range (key, bounds ?gt ?gte ?lt ?lte ()) 
 
   (** Create a range condition for integers *)
   let range_int key ?gt ?gte ?lt ?lte () =
-    RangeInt (key, bounds ?gt ?gte ?lt ?lte ())
+    RangeInt (key, bounds ?gt ?gte ?lt ?lte ()) 
 
   (** Create a geo radius condition *)
   let geo_radius key ~lat ~lon ~radius_m =
@@ -797,7 +770,7 @@ end
 *)
 
 (** Batch upsert with automatic chunking *)
-let batch_upsert ?(config=default_config) ~collection ~points ?(chunk_size=100) () =
+let batch_upsert ~sw ~net ~clock ?(config=default_config) ~collection ~points ?(chunk_size=100) () =
   let*? () = validate_collection collection in
   let*? () = validate_chunk_size chunk_size in
   let chunks =
@@ -818,11 +791,10 @@ let batch_upsert ?(config=default_config) ~collection ~points ?(chunk_size=100) 
   in
 
   let rec process_chunks total = function
-    | [] -> Lwt.return_ok total
+    | [] -> Ok total
     | chunk :: rest ->
-      let* result = upsert ~config ~collection ~points:chunk () in
-      match result with
-      | Error e -> Lwt.return_error e
+      match upsert ~sw ~net ~clock ~config ~collection ~points:chunk () with
+      | Error e -> Error e
       | Ok n -> process_chunks (total + n) rest
   in
   process_chunks 0 chunks
@@ -830,7 +802,7 @@ let batch_upsert ?(config=default_config) ~collection ~points ?(chunk_size=100) 
 (** {1 Recommend API} *)
 
 (** Recommend similar points based on positive/negative examples *)
-let recommend ?(config=default_config) ~collection ~positive ?(negative=[]) ~limit () =
+let recommend ~sw ~net ~clock ?(config=default_config) ~collection ~positive ?(negative=[]) ~limit () =
   let*? () = validate_collection collection in
   let*? () = validate_limit limit in
   let path = Printf.sprintf "/collections/%s/points/recommend" collection in
@@ -840,9 +812,8 @@ let recommend ?(config=default_config) ~collection ~positive ?(negative=[]) ~lim
     ("limit", `Int limit);
     ("with_payload", `Bool true);
   ] in
-  let* result = make_request ~config ~meth:`POST ~path ~body () in
-  match result with
-  | Error e -> Lwt.return_error e
+  match make_request ~sw ~net ~clock ~config ~meth:`POST ~path ~body () with
+  | Error e -> Error e
   | Ok body ->
     try
       let json = Yojson.Safe.from_string body in
@@ -856,6 +827,6 @@ let recommend ?(config=default_config) ~collection ~positive ?(negative=[]) ~lim
           { id; score; payload; vector = None }
         )
       in
-      Lwt.return_ok results
+      Ok results
     with exn ->
-      Lwt.return_error (ParseError (Printexc.to_string exn))
+      Error (ParseError (Printexc.to_string exn))

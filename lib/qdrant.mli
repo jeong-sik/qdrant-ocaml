@@ -77,58 +77,50 @@ val error_to_string : error -> string
 
 (** {1 Health & Info} *)
 
-val health : ?config:config -> unit -> (bool, error) result Lwt.t
-val version : ?config:config -> unit -> (string, error) result Lwt.t
+val health : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> unit -> (bool, error) result
+val version : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> unit -> (string, error) result
 
 (** {1 Collections} *)
 
-val list_collections : ?config:config -> unit -> (string list, error) result Lwt.t
-val collection_exists : ?config:config -> name:string -> unit -> (bool, error) result Lwt.t
-val get_collection : ?config:config -> name:string -> unit -> (collection_info, error) result Lwt.t
-val create_collection : ?config:config -> name:string -> vector_config:vector_config -> unit -> (unit, error) result Lwt.t
-val delete_collection : ?config:config -> name:string -> unit -> (unit, error) result Lwt.t
+val list_collections : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> unit -> (string list, error) result
+val collection_exists : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> name:string -> unit -> (bool, error) result
+val get_collection : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> name:string -> unit -> (collection_info, error) result
+val create_collection : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> name:string -> vector_config:vector_config -> unit -> (unit, error) result
+val delete_collection : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> name:string -> unit -> (unit, error) result
 
 (** {1 Points} *)
 
-val upsert : ?config:config -> collection:string -> points:point list -> unit -> (int, error) result Lwt.t
-val delete_points : ?config:config -> collection:string -> ids:string list -> unit -> (unit, error) result Lwt.t
-val get_point : ?config:config -> collection:string -> id:string -> unit -> (search_result, error) result Lwt.t
+val upsert : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> points:point list -> unit -> (int, error) result
+val delete_points : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> ids:string list -> unit -> (unit, error) result
+val get_point : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> id:string -> unit -> (search_result, error) result
 
 (** {1 Search} *)
 
-val search : ?config:config -> collection:string -> vector:float array -> limit:int -> ?score_threshold:float -> ?with_vector:bool -> unit -> (search_result list, error) result Lwt.t
-val search_with_filter : ?config:config -> collection:string -> vector:float array -> limit:int -> filter:Yojson.Safe.t -> ?score_threshold:float -> ?with_vector:bool -> unit -> (search_result list, error) result Lwt.t
+val search : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> vector:float array -> limit:int -> ?score_threshold:float -> ?with_vector:bool -> unit -> (search_result list, error) result
+val search_with_filter : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> vector:float array -> limit:int -> filter:Yojson.Safe.t -> ?score_threshold:float -> ?with_vector:bool -> unit -> (search_result list, error) result
 
 (** {1 Scroll} *)
 
-val scroll : ?config:config -> collection:string -> ?limit:int -> ?offset:string -> unit -> (search_result list * string option, error) result Lwt.t
-val count : ?config:config -> collection:string -> unit -> (int, error) result Lwt.t
+val scroll : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> ?limit:int -> ?offset:string -> unit -> (search_result list * string option, error) result
+val count : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> unit -> (int, error) result
 
 (** {1 Batch Operations} *)
 
-val batch_upsert : ?config:config -> collection:string -> points:point list -> ?chunk_size:int -> unit -> (int, error) result Lwt.t
+val batch_upsert : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> points:point list -> ?chunk_size:int -> unit -> (int, error) result
 
 (** {1 Recommend} *)
 
-val recommend : ?config:config -> collection:string -> positive:string list -> ?negative:string list -> limit:int -> unit -> (search_result list, error) result Lwt.t
+val recommend : sw:Eio.Switch.t -> net:_ Eio.Net.t -> clock:_ Eio.Time.clock -> ?config:config -> collection:string -> positive:string list -> ?negative:string list -> limit:int -> unit -> (search_result list, error) result
 
-(** {1 Typed Filter API}
-
-    Type-safe, declarative filter construction using sum types.
-    Follows functional programming principles: explicit, declarative, exhaustive.
-*)
+(** {1 Typed Filter API} *)
 
 module Filter : sig
-  (** {2 Sum Types} *)
-
-  (** Primitive value types *)
   type value =
     | String of string
     | Int of int
     | Float of float
     | Bool of bool
 
-  (** Range bounds - at least one must be Some *)
   type 'a bounds = {
     gt: 'a option;
     gte: 'a option;
@@ -136,13 +128,11 @@ module Filter : sig
     lte: 'a option;
   }
 
-  (** Geo point *)
   type geo_point = {
     lat: float;
     lon: float;
   }
 
-  (** Filter condition - explicit, typed variants *)
   type condition =
     | MatchKeyword of string * string
     | MatchInt of string * int
@@ -158,23 +148,14 @@ module Filter : sig
     | NotEmpty of string
     | Nested of t
 
-  (** Filter combinator - how to combine conditions *)
   and t =
     | Must of condition list
     | Should of condition list
     | MustNot of condition list
     | And of t list
 
-  (** {2 Smart Constructors} *)
-
   val bounds : ?gt:'a -> ?gte:'a -> ?lt:'a -> ?lte:'a -> unit -> 'a bounds
   val empty_bounds : 'a bounds
-
-  (** {2 Fluent Helper Functions}
-
-      Go/Rust-inspired builder pattern for ergonomic filter construction.
-      These are convenience wrappers around the sum types.
-  *)
 
   val match_keyword : string -> string -> condition
   val match_int : string -> int -> condition
@@ -194,8 +175,6 @@ module Filter : sig
   val should : condition list -> t
   val must_not : condition list -> t
   val combine : t list -> t
-
-  (** {2 JSON Conversion} *)
 
   val value_to_json : value -> Yojson.Safe.t
   val condition_to_json : condition -> Yojson.Safe.t

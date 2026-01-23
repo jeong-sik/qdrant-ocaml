@@ -13,7 +13,7 @@ Pure OCaml client for [Qdrant](https://qdrant.tech/) vector database.
 - **Two Filter APIs**: Sum types (explicit) + Fluent helpers (ergonomic)
 - **Batch operations** with automatic chunking (Python-inspired)
 - **Recommend API** with positive/negative examples
-- **Async I/O** with Lwt
+- **Direct-style Async I/O** with Eio (OCaml 5.x)
 - **Type-safe** OCaml design
 
 ## Install
@@ -25,30 +25,31 @@ opam install qdrant
 ## Quick Start
 
 ```ocaml
-let () = Lwt_main.run begin
-  let open Lwt.Syntax in
+let () = Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  let net = Eio.Stdenv.net env in
+  let clock = Eio.Stdenv.clock env in
   let open Qdrant in
 
   (* Create collection *)
-  let* _ = create_collection
+  let _ = create_collection ~sw ~net ~clock
     ~name:"my_collection"
     ~vector_config:{ size = 1024; distance = Cosine }
     () in
 
   (* Insert points *)
-  let* _ = upsert ~collection:"my_collection" ~points:[
+  let _ = upsert ~sw ~net ~clock ~collection:"my_collection" ~points:[
     { id = "1"; vector = my_embedding; payload = [("text", `String "hello")] }
   ] () in
 
   (* Search *)
-  let* results = search
+  let results = search ~sw ~net ~clock
     ~collection:"my_collection"
     ~vector:query_embedding
     ~limit:10
     () in
 
-  Lwt.return ()
-end
+  Printf.printf "Found %d results\n" (List.length results)
 ```
 
 ## Filter API
@@ -118,7 +119,7 @@ let filter = must [is_not_null "required_field"]
 Both styles produce identical JSON and can be used with `search_with_filter`:
 
 ```ocaml
-let* results = search_with_filter
+let results = search_with_filter ~sw ~net ~clock
   ~collection:"items"
   ~vector:query_vec
   ~limit:10
@@ -132,7 +133,7 @@ Python-inspired batch upsert with automatic chunking:
 
 ```ocaml
 (* Insert 10,000 points in chunks of 100 *)
-let* count = batch_upsert
+let count = batch_upsert ~sw ~net ~clock
   ~collection:"embeddings"
   ~points:large_point_list
   ~chunk_size:100
@@ -145,8 +146,8 @@ Printf.printf "Inserted %d points\n" count
 Find similar items based on examples:
 
 ```ocaml
-let* recommendations = recommend
-  ~collection:"products"
+let recommendations = recommend ~sw ~net ~clock
+  ~collection:"id_of_collection"
   ~positive:["liked-item-1"; "liked-item-2"]
   ~negative:["disliked-item"]
   ~limit:10
@@ -165,14 +166,14 @@ export QDRANT_API_KEY="your-api-key"  # optional
 ```ocaml
 (* Explicit is better than implicit - use config_from_env *)
 let config = Qdrant.config_from_env () in
-let* result = Qdrant.health ~config () in
+let result = Qdrant.health ~sw ~net ~clock ~config () in
 ...
 ```
 
 ### Programmatic Configuration
 
 ```ocaml
-let config = Qdrant.{
+let config = Qdrant.{ 
   base_url = "https://your-qdrant.cloud";
   api_key = Some "your-key";
   timeout_s = 30.0;
@@ -183,7 +184,7 @@ let config = Qdrant.{
 
 ```ocaml
 (* default_config = localhost:6333, no API key, 30s timeout *)
-let* result = Qdrant.health () in  (* uses default_config *)
+let result = Qdrant.health ~sw ~net ~clock () in  (* uses default_config *)
 ```
 
 ## API Reference
