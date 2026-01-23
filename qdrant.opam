@@ -10,11 +10,11 @@ license: "MIT"
 homepage: "https://github.com/jeong-sik/qdrant-ocaml"
 bug-reports: "https://github.com/jeong-sik/qdrant-ocaml/issues"
 depends: [
-  "ocaml" {>= "4.14"}
+  "ocaml" {>= "5.1.0"}
   "dune" {>= "3.0" & >= "3.0"}
-  "lwt" {>= "5.6"}
-  "lwt_ppx" {>= "2.1"}
-  "cohttp-lwt-unix" {>= "5.0"}
+  "eio" {>= "0.12"}
+  "eio_main" {>= "0.12"}
+  "cohttp-eio" {>= "0.1.0"}
   "yojson" {>= "2.0"}
   "uri" {>= "4.0"}
   "alcotest" {with-test & >= "1.7"}
